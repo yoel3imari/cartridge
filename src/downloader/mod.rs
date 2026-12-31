@@ -12,6 +12,7 @@ use reqwest::Client;
 use crate::downloader::progress::create_download_progress_bar;
 use crate::downloader::verifier::compute_sha256;
 use crate::error::{CartridgeError, Result};
+use crate::util::retry::SendError;
 
 pub struct Downloader {
     client: Client,
@@ -78,6 +79,25 @@ impl Downloader {
         std::fs::rename(&temp_dest, dest_path)?;
 
         Ok((downloaded, sha256))
+    }
+
+    /// Issue a HEAD request and return the advertised `Content-Length`, if any.
+    pub async fn head_content_length(&self, url: &str) -> Result<Option<u64>> {
+        let response = crate::util::retry::send_with_retry(|| self.client.head(url))
+            .await
+            .map_err(|e| match e {
+                SendError::Network(e) => CartridgeError::Network(e),
+                e => e.into_catalog("HEAD request failed"),
+            })?;
+
+        if !response.status().is_success() {
+            return Err(CartridgeError::Catalog(format!(
+                "HEAD request returned HTTP status: {}",
+                response.status()
+            )));
+        }
+
+        Ok(response.content_length())
     }
 }
 

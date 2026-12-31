@@ -12,6 +12,7 @@ fn test_state_store_registration() {
         name: "Test App".to_string(),
         version: "1.0.0".to_string(),
         source: "gh:test/app".to_string(),
+        download_url: Some("https://example.com/test.AppImage".to_string()),
         binary_path: PathBuf::from("/tmp/test.AppImage"),
         backup_binary_path: None,
         desktop_file: Some(PathBuf::from("/tmp/test.desktop")),
@@ -37,4 +38,35 @@ fn test_state_store_registration() {
     assert_eq!(loaded_app.name, "Test App");
     assert_eq!(loaded_app.version, "1.0.0");
     assert_eq!(loaded_app.file_size, 1048576);
+    assert_eq!(
+        loaded_app.download_url.as_deref(),
+        Some("https://example.com/test.AppImage")
+    );
+}
+
+#[test]
+fn test_legacy_state_without_download_url_loads() {
+    let legacy = r#"{
+        "apps": {
+            "legacy": {
+                "id": "legacy",
+                "name": "Legacy App",
+                "version": "1.0.0",
+                "source": "gh:test/legacy",
+                "binary_path": "/tmp/legacy.AppImage",
+                "backup_binary_path": null,
+                "desktop_file": null,
+                "icon_paths": [],
+                "symlink_path": null,
+                "installed_at": "2026-10-07T12:00:00Z",
+                "sha256": null,
+                "file_size": 42
+            }
+        }
+    }"#;
+
+    let loaded: AppRegistry = serde_json::from_str(legacy).unwrap();
+    let app = loaded.apps.get("legacy").unwrap();
+    assert_eq!(app.name, "Legacy App");
+    assert_eq!(app.download_url, None);
 }

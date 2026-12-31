@@ -59,9 +59,9 @@ impl AppImageHubCatalog {
             .timeout(Duration::from_secs(30))
             .build()?;
 
-        let response = client.get(FEED_URL).send().await.map_err(|e| {
-            CartridgeError::Catalog(format!("Failed to download AppImageHub feed: {e}"))
-        })?;
+        let response = crate::util::retry::send_with_retry(|| client.get(FEED_URL))
+            .await
+            .map_err(|e| e.into_catalog("Failed to download AppImageHub feed"))?;
 
         if !response.status().is_success() {
             return Err(CartridgeError::Catalog(format!(

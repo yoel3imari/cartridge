@@ -11,6 +11,13 @@ use crate::sandbox::SandboxRunner;
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
+    let updater = crate::updater::SelfUpdater::new();
+    if !matches!(
+        &cli.command,
+        Commands::Completions(_) | Commands::SelfUpdate
+    ) {
+        updater.notify_if_outdated().await;
+    }
     let manager = AppManager::new();
 
     match cli.command {
@@ -58,7 +65,9 @@ pub async fn run() -> Result<()> {
         }
 
         Commands::Install(args) => {
-            manager.install(&args.target, args.name.as_deref()).await?;
+            manager
+                .install(&args.target, args.name.as_deref(), args.force)
+                .await?;
         }
 
         Commands::Integrate(args) => {
@@ -80,6 +89,14 @@ pub async fn run() -> Result<()> {
                 args.app_id.as_deref()
             };
             manager.update(target).await?;
+        }
+
+        Commands::Audit(args) => {
+            manager.audit(args.app_id.as_deref()).await?;
+        }
+
+        Commands::SelfUpdate => {
+            updater.self_update().await?;
         }
 
         Commands::Rollback(args) => {

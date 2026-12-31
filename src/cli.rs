@@ -34,6 +34,13 @@ pub enum Commands {
     /// Update one or all installed AppImages
     Update(UpdateArgs),
 
+    /// Check installed applications for newer upstream versions
+    Audit(AuditArgs),
+
+    /// Update the cart binary itself to the latest cartridge release
+    #[command(alias = "self-upgrade")]
+    SelfUpdate,
+
     /// Rollback an application to its previous version
     Rollback(RollbackArgs),
 
@@ -83,6 +90,10 @@ pub struct InstallArgs {
     /// Custom identifier / command name for the app
     #[arg(short, long)]
     pub name: Option<String>,
+
+    /// Reinstall even if the app is already installed and up to date
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Args, Debug)]
@@ -109,6 +120,12 @@ pub struct UpdateArgs {
     /// Update all installed applications
     #[arg(short, long)]
     pub all: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AuditArgs {
+    /// App ID to audit (leave empty to audit all installed apps)
+    pub app_id: Option<String>,
 }
 
 #[derive(Args, Debug)]

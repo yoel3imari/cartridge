@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Pre-install version check**: `cart install` now detects an existing installation, skips the download when it is already up to date, and updates in place when a newer version is available. Use `--force` to reinstall regardless.
+- **`cart audit [app]`**: New read-only command that reports installed vs. latest versions for all installed applications (or a single app), using GitHub release tags for `gh:` sources and `Content-Length` checks for URL/AppImageHub sources.
+- **Network retries**: Catalog feed fetches, GitHub API requests, and version HEAD checks retry transient failures (timeouts, 408/429/5xx) up to 3 times with exponential backoff.
+- **Self-update (`cart self-update`)**: Downloads the matching release archive for the current architecture, verifies it against the release `SHA256SUMS`, and atomically replaces the installed `cart`/`cartridge` binaries.
+- **Update notice**: Interactive invocations check for a newer Cartridge release at most once per day (cached in `~/.cache/cartridge/update_check.json`) and point to `cart self-update`. Disable with `CARTRIDGE_NO_UPDATE_CHECK=1`.
+
+### Fixed
+- **Update backup ordering**: Updates now download to a staging file before moving the previous binary aside, so releases that reuse the same asset filename no longer overwrite the backup and fail re-integration.
+
 ## [0.1.0] - 2026-10-07
 
 ### Added

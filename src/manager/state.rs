@@ -14,6 +14,9 @@ pub struct InstalledApp {
     pub name: String,
     pub version: String,
     pub source: String,
+    /// URL the binary was downloaded from, used for update checks.
+    #[serde(default)]
+    pub download_url: Option<String>,
     pub binary_path: PathBuf,
     pub backup_binary_path: Option<PathBuf>,
     pub desktop_file: Option<PathBuf>,

@@ -7,6 +7,7 @@ pub mod extractor;
 pub mod integrator;
 pub mod manager;
 pub mod sandbox;
+pub mod updater;
 pub mod util;
 
 pub use app::run;

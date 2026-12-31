@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use comfy_table::modifiers::UTF8_ROUND_CORNERS;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Cell, Color, Table};
+use futures_util::StreamExt;
 
 use crate::catalog::{SearchService, clean_app_name, sanitize_id};
 use crate::downloader::Downloader;
@@ -14,6 +15,65 @@ use crate::extractor::AppImageExtractor;
 use crate::integrator::Integrator;
 use crate::manager::state::{InstalledApp, StateStore, now_iso};
 use crate::util::xdg::XdgPaths;
+
+/// Result of comparing an installed application against its upstream source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionCheck {
+    /// Installed version matches the latest upstream version.
+    UpToDate { latest: String },
+    /// A newer upstream version exists.
+    UpdateAvailable { latest: String },
+    /// No newer version could be determined (e.g. local install).
+    Unknown { reason: String },
+    /// The upstream check itself failed (network, API, ...).
+    Error(String),
+}
+
+/// Strip whitespace and a single leading `v`/`V` so `v1.0` and `1.0` compare equal.
+fn normalize_version(version: &str) -> &str {
+    let trimmed = version.trim();
+    trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed)
+}
+
+fn compare_versions(current: &str, latest: &str) -> VersionCheck {
+    let latest = latest.trim().to_string();
+    if normalize_version(current) == normalize_version(&latest) {
+        VersionCheck::UpToDate { latest }
+    } else {
+        VersionCheck::UpdateAvailable { latest }
+    }
+}
+
+fn compare_sizes(installed_size: u64, remote_size: Option<u64>) -> VersionCheck {
+    match remote_size {
+        Some(size) if size == installed_size => VersionCheck::UpToDate {
+            latest: format_size(size),
+        },
+        Some(size) => VersionCheck::UpdateAvailable {
+            latest: format_size(size),
+        },
+        None => VersionCheck::Unknown {
+            reason: "server did not report Content-Length".to_string(),
+        },
+    }
+}
+
+fn format_size(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// Undo a half-completed replacement: drop the new binary and move the backup
+/// back to its original location.
+fn restore_previous_binary(
+    new_binary: &Path,
+    previous: Option<&InstalledApp>,
+    backup: Option<&Path>,
+) {
+    let _ = fs::remove_file(new_binary);
+    if let (Some(prev), Some(backup)) = (previous, backup) {
+        let _ = fs::rename(backup, &prev.binary_path);
+    }
+}
 
 pub struct AppManager {
     xdg: XdgPaths,
@@ -36,8 +96,17 @@ impl AppManager {
         }
     }
 
-    /// Install an application from catalog name, GitHub repo, or URL
-    pub async fn install(&self, target: &str, custom_id: Option<&str>) -> Result<InstalledApp> {
+    /// Install an application from catalog name, GitHub repo, or URL.
+    ///
+    /// If the application is already installed, its version is checked against
+    /// upstream first: up-to-date installs are skipped, older ones are updated
+    /// in place. Pass `force` to reinstall regardless.
+    pub async fn install(
+        &self,
+        target: &str,
+        custom_id: Option<&str>,
+        force: bool,
+    ) -> Result<InstalledApp> {
         self.xdg.ensure_dirs()?;
 
         // Case 0: Local file path on disk
@@ -73,6 +142,13 @@ impl AppManager {
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| sanitize_id(&app_name));
 
+            if !force && let Some(existing) = self.state.get_app(&app_id)? {
+                let check = self.check_url_for_existing(&existing, target).await;
+                if let Some(skip) = self.handle_existing_install(existing, check)? {
+                    return Ok(skip);
+                }
+            }
+
             return self
                 .download_and_install_file(target, &app_id, &app_name, "unknown", target, file_name)
                 .await;
@@ -92,6 +168,13 @@ impl AppManager {
             let app_name = target.split('/').next_back().unwrap_or(target);
             let version = release.tag_name;
             let source = format!("gh:{}", target);
+
+            if !force && let Some(existing) = self.state.get_app(&app_id)? {
+                let check = compare_versions(&existing.version, &version);
+                if let Some(skip) = self.handle_existing_install(existing, check)? {
+                    return Ok(skip);
+                }
+            }
 
             return self
                 .download_and_install_file(
@@ -119,11 +202,36 @@ impl AppManager {
             .map(|s| s.to_string())
             .unwrap_or_else(|| best.id.clone());
 
+        // Resolve download source once; fall back to the raw link if GitHub
+        // resolution fails (mirrors the previous silent fallthrough).
+        let resolved_gh = match best.github_repo {
+            Some(ref gh_repo) => self
+                .search_service
+                .github()
+                .resolve_appimage(gh_repo)
+                .await
+                .ok(),
+            None => None,
+        };
+
+        if !force && let Some(existing) = self.state.get_app(&app_id)? {
+            let check = if let Some((ref release, _)) = resolved_gh {
+                compare_versions(&existing.version, &release.tag_name)
+            } else if let Some(ref dl_url) = best.download_url {
+                self.check_url_for_existing(&existing, dl_url).await
+            } else {
+                VersionCheck::Unknown {
+                    reason: "no download source resolved".to_string(),
+                }
+            };
+            if let Some(skip) = self.handle_existing_install(existing, check)? {
+                return Ok(skip);
+            }
+        }
+
         // Resolve download source
-        if let Some(ref gh_repo) = best.github_repo
-            && let Ok((release, asset)) =
-                self.search_service.github().resolve_appimage(gh_repo).await
-        {
+        if let Some((release, asset)) = resolved_gh {
+            let gh_repo = best.github_repo.as_deref().unwrap_or_default();
             let source = format!("gh:{}", gh_repo);
             return self
                 .download_and_install_file(
@@ -157,7 +265,117 @@ impl AppManager {
         )))
     }
 
-    /// Internal routine: download, extract, integrate, save state
+    /// Decide what to do when an install target is already registered.
+    ///
+    /// Returns `Ok(Some(existing))` when the caller should stop (up to date or
+    /// unverifiable), `Ok(None)` when an in-place update should proceed.
+    fn handle_existing_install(
+        &self,
+        existing: InstalledApp,
+        check: VersionCheck,
+    ) -> Result<Option<InstalledApp>> {
+        match check {
+            VersionCheck::UpdateAvailable { latest } => {
+                println!(
+                    "⬆️  Newer version available for {} ({} -> {}), updating...",
+                    existing.name, existing.version, latest
+                );
+                Ok(None)
+            }
+            VersionCheck::UpToDate { latest } => {
+                println!(
+                    "✅ {} is already installed (v{}) and up to date.",
+                    existing.name, latest
+                );
+                println!(
+                    "💡 Use 'cart install {} --force' to reinstall.",
+                    existing.id
+                );
+                Ok(Some(existing))
+            }
+            VersionCheck::Unknown { reason } => {
+                println!(
+                    "ℹ️  {} is already installed, but a newer version could not be verified ({}).",
+                    existing.name, reason
+                );
+                println!(
+                    "💡 Use 'cart install {} --force' to reinstall.",
+                    existing.id
+                );
+                Ok(Some(existing))
+            }
+            VersionCheck::Error(err) => {
+                println!(
+                    "⚠️  {} is already installed, but checking for a newer version failed: {}.",
+                    existing.name, err
+                );
+                println!(
+                    "💡 Use 'cart install {} --force' to reinstall.",
+                    existing.id
+                );
+                Ok(Some(existing))
+            }
+        }
+    }
+
+    /// Check an already-installed app against an explicit download URL using
+    /// its advertised Content-Length.
+    async fn check_url_for_existing(&self, existing: &InstalledApp, url: &str) -> VersionCheck {
+        match self.downloader.head_content_length(url).await {
+            Ok(remote) => compare_sizes(existing.file_size, remote),
+            Err(e) => VersionCheck::Error(e.to_string()),
+        }
+    }
+
+    /// Compare an installed application against its upstream source.
+    pub async fn check_for_update(&self, app: &InstalledApp) -> VersionCheck {
+        if let Some(repo) = app.source.strip_prefix("gh:") {
+            return match self.search_service.github().get_latest_release(repo).await {
+                Ok(release) => compare_versions(&app.version, &release.tag_name),
+                Err(e) => VersionCheck::Error(e.to_string()),
+            };
+        }
+
+        if app.source.starts_with("local:") {
+            return VersionCheck::Unknown {
+                reason: "local installation".to_string(),
+            };
+        }
+
+        match self.resolve_check_url(app).await {
+            Some(url) => match self.downloader.head_content_length(&url).await {
+                Ok(remote) => compare_sizes(app.file_size, remote),
+                Err(e) => VersionCheck::Error(e.to_string()),
+            },
+            None => VersionCheck::Unknown {
+                reason: "no download URL recorded".to_string(),
+            },
+        }
+    }
+
+    /// Find the upstream URL to check an installed app against.
+    async fn resolve_check_url(&self, app: &InstalledApp) -> Option<String> {
+        if let Some(url) = app.download_url.clone() {
+            return Some(url);
+        }
+
+        // Older direct-URL installs stored the URL as their source.
+        if app.source.starts_with("http://") || app.source.starts_with("https://") {
+            return Some(app.source.clone());
+        }
+
+        // Legacy AppImageHub entries did not record the URL; look it up again.
+        match self.search_service.appimagehub().find_item(&app.name).await {
+            Ok(Some(item)) => item
+                .get_links()
+                .into_iter()
+                .find(|l| l.link_type.as_deref() == Some("Download"))
+                .and_then(|l| l.url),
+            _ => None,
+        }
+    }
+
+    /// Internal routine: download, extract, integrate, save state.
     async fn download_and_install_file(
         &self,
         url: &str,
@@ -167,48 +385,133 @@ impl AppManager {
         source: &str,
         file_name: &str,
     ) -> Result<InstalledApp> {
+        let (installed_app, replaced_existing) = self
+            .fetch_integrate_and_register(url, app_id, app_name, version, source, file_name)
+            .await?;
+
+        if replaced_existing {
+            println!(
+                "✨ Updated {} to v{}! Run it with: {}",
+                app_name, version, app_id
+            );
+        } else {
+            println!(
+                "✨ Successfully installed {} v{}! Run it with: {}",
+                app_name, version, app_id
+            );
+            self.print_post_install_hints(app_id);
+        }
+
+        Ok(installed_app)
+    }
+
+    /// Download into a staging path, safely swap it into place (backing up any
+    /// previous binary for rollback), integrate, and register the new state.
+    ///
+    /// Returns the installed app and whether a previous installation was
+    /// replaced.
+    async fn fetch_integrate_and_register(
+        &self,
+        url: &str,
+        app_id: &str,
+        app_name: &str,
+        version: &str,
+        source: &str,
+        file_name: &str,
+    ) -> Result<(InstalledApp, bool)> {
         let app_dir = self.xdg.apps_dir().join(app_id);
         fs::create_dir_all(&app_dir)?;
 
         let final_binary = app_dir.join(file_name);
+        let temp_binary = app_dir.join(format!("{file_name}.new"));
         println!("⬇️  Downloading {} ({})...", app_name, version);
 
-        let (bytes_downloaded, sha256) = self
+        let download_result = self
             .downloader
-            .download_file(url, &final_binary, app_name)
-            .await?;
+            .download_file(url, &temp_binary, app_name)
+            .await;
+        let (bytes_downloaded, sha256) = match download_result {
+            Ok(result) => result,
+            Err(e) => {
+                // Never touch the existing install if the download failed.
+                let _ = fs::remove_file(format!("{}.part", temp_binary.display()));
+                let _ = fs::remove_file(&temp_binary);
+                return Err(e);
+            }
+        };
+
+        let previous = self.state.get_app(app_id).ok().flatten();
+
+        // Move the previous binary aside *before* the new one takes its path,
+        // so an asset that keeps the same file name across releases is not
+        // clobbered before it can be backed up.
+        let backup = match previous.as_ref() {
+            Some(prev) if prev.binary_path.exists() => {
+                let backup_name = format!(
+                    "{}.old",
+                    prev.binary_path
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .unwrap_or("app.AppImage")
+                );
+                let backup_path = app_dir.join(backup_name);
+                fs::rename(&prev.binary_path, &backup_path)?;
+                Some(backup_path)
+            }
+            _ => None,
+        };
+
+        if final_binary.exists() {
+            let _ = fs::remove_file(&final_binary);
+        }
+        fs::rename(&temp_binary, &final_binary)?;
 
         println!("📦 Extracting metadata & desktop assets...");
-        let extracted = AppImageExtractor::extract_metadata(&final_binary)?;
+        let extracted = match AppImageExtractor::extract_metadata(&final_binary) {
+            Ok(extracted) => extracted,
+            Err(e) => {
+                restore_previous_binary(&final_binary, previous.as_ref(), backup.as_deref());
+                return Err(e);
+            }
+        };
 
         println!("🔗 Integrating desktop entry, icons, and command symlink...");
         let integration =
-            self.integrator
-                .integrate(app_id, app_name, &final_binary, &extracted, &[], None)?;
+            match self
+                .integrator
+                .integrate(app_id, app_name, &final_binary, &extracted, &[], None)
+            {
+                Ok(integration) => integration,
+                Err(e) => {
+                    restore_previous_binary(&final_binary, previous.as_ref(), backup.as_deref());
+                    return Err(e);
+                }
+            };
+
+        let installed_at = previous
+            .as_ref()
+            .map(|p| p.installed_at.clone())
+            .unwrap_or_else(now_iso);
+        let replaced_existing = previous.is_some();
 
         let installed_app = InstalledApp {
             id: app_id.to_string(),
             name: app_name.to_string(),
             version: version.to_string(),
             source: source.to_string(),
+            download_url: Some(url.to_string()),
             binary_path: final_binary,
-            backup_binary_path: None,
+            backup_binary_path: backup,
             desktop_file: Some(integration.desktop_file),
             icon_paths: integration.icon_paths,
             symlink_path: Some(integration.symlink_path),
-            installed_at: now_iso(),
+            installed_at,
             sha256: Some(sha256),
             file_size: bytes_downloaded,
         };
 
         self.state.register_app(installed_app.clone())?;
-        println!(
-            "✨ Successfully installed {} v{}! Run it with: {}",
-            app_name, version, app_id
-        );
-        self.print_post_install_hints(app_id);
-
-        Ok(installed_app)
+        Ok((installed_app, replaced_existing))
     }
 
     fn print_post_install_hints(&self, app_id: &str) {
@@ -277,6 +580,7 @@ impl AppManager {
             name: app_name.clone(),
             version: "local".to_string(),
             source: format!("local:{}", local_path.display()),
+            download_url: None,
             binary_path: target_binary,
             backup_binary_path: None,
             desktop_file: Some(integration.desktop_file),
@@ -451,7 +755,7 @@ impl AppManager {
             return Ok(());
         }
 
-        for mut app in apps_to_update {
+        for app in apps_to_update {
             if !app.source.starts_with("gh:") {
                 println!(
                     "ℹ️  Skipping '{}' (source '{}' does not support auto-update yet)",
@@ -468,7 +772,10 @@ impl AppManager {
 
             match self.search_service.github().resolve_appimage(gh_repo).await {
                 Ok((release, asset)) => {
-                    if release.tag_name == app.version {
+                    if matches!(
+                        compare_versions(&app.version, &release.tag_name),
+                        VersionCheck::UpToDate { .. }
+                    ) {
                         println!("✅ {} is already up to date ({})", app.name, app.version);
                         continue;
                     }
@@ -478,55 +785,116 @@ impl AppManager {
                         app.name, app.version, release.tag_name
                     );
 
-                    let app_dir = self.xdg.apps_dir().join(&app.id);
-                    let backup_file = app_dir.join(format!(
-                        "{}.old",
-                        app.binary_path
-                            .file_name()
-                            .and_then(|f| f.to_str())
-                            .unwrap_or("app.AppImage")
-                    ));
-                    let new_file = app_dir.join(&asset.name);
-
-                    // Download new version
-                    let (size, sha256) = self
-                        .downloader
-                        .download_file(&asset.browser_download_url, &new_file, &app.name)
-                        .await?;
-
-                    // Move old binary to backup
-                    if app.binary_path.exists() {
-                        let _ = fs::rename(&app.binary_path, &backup_file);
+                    // Downloads to a staging file, backs up the old binary, then
+                    // swaps atomically and re-integrates.
+                    match self
+                        .fetch_integrate_and_register(
+                            &asset.browser_download_url,
+                            &app.id,
+                            &app.name,
+                            &release.tag_name,
+                            &app.source,
+                            &asset.name,
+                        )
+                        .await
+                    {
+                        Ok((updated, _)) => {
+                            println!("✨ Updated {} to {}!", updated.name, updated.version);
+                        }
+                        Err(e) => {
+                            println!("⚠️  Failed to update {}: {}", app.name, e);
+                        }
                     }
-
-                    // Re-integrate
-                    let extracted = AppImageExtractor::extract_metadata(&new_file)?;
-                    let integration = self.integrator.integrate(
-                        &app.id,
-                        &app.name,
-                        &new_file,
-                        &extracted,
-                        &[],
-                        None,
-                    )?;
-
-                    // Update state
-                    app.version = release.tag_name;
-                    app.binary_path = new_file;
-                    app.backup_binary_path = Some(backup_file);
-                    app.file_size = size;
-                    app.sha256 = Some(sha256);
-                    app.desktop_file = Some(integration.desktop_file);
-                    app.icon_paths = integration.icon_paths;
-                    app.symlink_path = Some(integration.symlink_path);
-
-                    self.state.register_app(app.clone())?;
-                    println!("✨ Updated {} to {}!", app.name, app.version);
                 }
                 Err(e) => {
                     println!("⚠️  Failed to check update for {}: {}", app.name, e);
                 }
             }
+        }
+
+        Ok(())
+    }
+
+    /// Check all installed applications (or a single one) for newer versions
+    /// without modifying anything.
+    pub async fn audit(&self, app_id: Option<&str>) -> Result<()> {
+        let apps = match app_id {
+            Some(id) => {
+                let app = self.state.get_app(id)?.ok_or_else(|| {
+                    CartridgeError::NotFound(format!("Application '{}' is not installed", id))
+                })?;
+                vec![app]
+            }
+            None => self.state.list_apps()?,
+        };
+
+        if apps.is_empty() {
+            println!("No applications installed to audit.");
+            return Ok(());
+        }
+
+        let mut checks: Vec<(InstalledApp, VersionCheck)> =
+            futures_util::stream::iter(apps.into_iter().map(|app| async move {
+                let check = self.check_for_update(&app).await;
+                (app, check)
+            }))
+            .buffer_unordered(4)
+            .collect()
+            .await;
+        checks.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+
+        let mut table = Table::new();
+        table
+            .load_preset(UTF8_FULL)
+            .apply_modifier(UTF8_ROUND_CORNERS)
+            .set_header(vec![
+                Cell::new("ID").fg(Color::Cyan),
+                Cell::new("Name").fg(Color::Cyan),
+                Cell::new("Installed").fg(Color::Cyan),
+                Cell::new("Latest").fg(Color::Cyan),
+                Cell::new("Status").fg(Color::Cyan),
+            ]);
+
+        let mut updates = 0;
+        for (app, check) in &checks {
+            let (latest, status, color) = match check {
+                VersionCheck::UpToDate { latest } => {
+                    (latest.clone(), "up-to-date".to_string(), Color::Green)
+                }
+                VersionCheck::UpdateAvailable { latest } => {
+                    updates += 1;
+                    (
+                        latest.clone(),
+                        "update available".to_string(),
+                        Color::Yellow,
+                    )
+                }
+                VersionCheck::Unknown { reason } => (
+                    "—".to_string(),
+                    format!("unknown ({reason})"),
+                    Color::DarkGrey,
+                ),
+                VersionCheck::Error(err) => ("—".to_string(), format!("error: {err}"), Color::Red),
+            };
+
+            table.add_row(vec![
+                Cell::new(&app.id).fg(Color::Green),
+                Cell::new(&app.name),
+                Cell::new(&app.version).fg(Color::Yellow),
+                Cell::new(latest),
+                Cell::new(status).fg(color),
+            ]);
+        }
+
+        println!("{table}");
+        if updates == 0 {
+            println!("✨ No updates available.");
+        } else {
+            println!(
+                "⬆️  {} of {} applications have updates available. Run 'cart update --all' to apply.",
+                updates,
+                checks.len()
+            );
         }
 
         Ok(())
@@ -644,5 +1012,68 @@ impl AppManager {
 impl Default for AppManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_comparison_is_up_to_date() {
+        assert_eq!(
+            compare_versions("1.2.3", "1.2.3"),
+            VersionCheck::UpToDate {
+                latest: "1.2.3".to_string()
+            }
+        );
+        assert_eq!(
+            compare_versions("v1.2.3", "1.2.3"),
+            VersionCheck::UpToDate {
+                latest: "1.2.3".to_string()
+            }
+        );
+        assert_eq!(
+            compare_versions("1.2.3", "v1.2.3"),
+            VersionCheck::UpToDate {
+                latest: "v1.2.3".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn version_comparison_detects_update() {
+        assert_eq!(
+            compare_versions("1.2.3", "1.3.0"),
+            VersionCheck::UpdateAvailable {
+                latest: "1.3.0".to_string()
+            }
+        );
+        assert_eq!(
+            compare_versions("v0.10.0", "v0.11.2"),
+            VersionCheck::UpdateAvailable {
+                latest: "v0.11.2".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn size_comparison_handles_known_and_missing_lengths() {
+        assert_eq!(
+            compare_sizes(1024, Some(1024)),
+            VersionCheck::UpToDate {
+                latest: format_size(1024)
+            }
+        );
+        assert_eq!(
+            compare_sizes(1024, Some(2048)),
+            VersionCheck::UpdateAvailable {
+                latest: format_size(2048)
+            }
+        );
+        assert!(matches!(
+            compare_sizes(1024, None),
+            VersionCheck::Unknown { .. }
+        ));
     }
 }
